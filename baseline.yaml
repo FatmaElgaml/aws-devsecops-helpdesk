@@ -186,6 +186,33 @@ Resources:
           AdditionalConfiguration:
             - { Name: ECS_FARGATE_AGENT_MANAGEMENT, Status: ENABLED }
 
+  TrailKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: p5-helpdesk CloudTrail log encryption key
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: CloudTrailEncrypt
+            Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: 'kms:GenerateDataKey*'
+            Resource: '*'
+            Condition:
+              StringEquals: { 'aws:SourceArn': !Sub 'arn:aws:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/p5-helpdesk-trail' }
+              StringLike: { 'kms:EncryptionContext:aws:cloudtrail:arn': !Sub 'arn:aws:cloudtrail:*:${AWS::AccountId}:trail/*' }
+          - Sid: CloudTrailDescribeKey
+            Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: 'kms:DescribeKey'
+            Resource: '*'
+
   TrailBucket:
     Type: AWS::S3::Bucket
     Properties:
@@ -193,7 +220,8 @@ Resources:
       PublicAccessBlockConfiguration: { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true }
       BucketEncryption:
         ServerSideEncryptionConfiguration:
-          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: 'aws:kms', KMSMasterKeyID: !GetAtt TrailKey.Arn }
+            BucketKeyEnabled: true
       LifecycleConfiguration:
         Rules:
           - { Id: expire-logs, Status: Enabled, ExpirationInDays: 90 }
@@ -227,6 +255,7 @@ Resources:
     Properties:
       TrailName: p5-helpdesk-trail
       S3BucketName: !Ref TrailBucket
+      KMSKeyId: !GetAtt TrailKey.Arn
       IsLogging: true
       IsMultiRegionTrail: true
       IncludeGlobalServiceEvents: true

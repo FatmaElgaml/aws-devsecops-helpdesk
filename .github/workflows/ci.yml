@@ -63,6 +63,7 @@ jobs:
           ignore-unfixed: true
           exit-code: '0'
           format: sarif
+          trivyignores: .trivyignore.yaml
           output: trivy-fs.sarif
       - name: Trivy filesystem scan - gate (prints findings in the log, fails on HIGH/CRITICAL)
         uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
@@ -74,6 +75,7 @@ jobs:
           exit-code: '1'
           format: table
           skip-setup-trivy: true
+          trivyignores: .trivyignore.yaml
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: trivy-fs-sarif, path: trivy-fs.sarif }

@@ -1,0 +1,26 @@
+# Accepted Trivy misconfiguration findings. Every entry needs a reason (reviewed by the team).
+# Scoped by file path so the same rule still fires anywhere else.
+misconfigurations:
+  - id: AWS-0035
+    paths: [template.yaml]
+    statement: >-
+      False positive. The task volume "tmp" is a plain scratch volume for the read-only root
+      file system. No EFS volume exists, so there is nothing to encrypt in transit.
+  - id: AWS-0104
+    paths: [template.yaml]
+    statement: >-
+      Accepted trade-off. The worker must reach AWS APIs (SQS, SES, Secrets Manager, ECR,
+      CloudWatch) and an HTTPS chat webhook. To avoid NAT gateway and VPC endpoint cost for a
+      short-lived project, egress is limited to TCP 443 with no inbound rules at all.
+      Production hardening: VPC endpoints plus a private subnet.
+  - id: AWS-0112
+    paths: [template.yaml]
+    statement: >-
+      False positive. The API uses the default execute-api endpoint and has no custom domain,
+      so there is no TLS policy to configure. API Gateway default endpoints enforce TLS 1.2+.
+  - id: AWS-0132
+    paths: [baseline.yaml]
+    statement: >-
+      Accepted for the SAM artifacts bucket only. It holds temporary build packages that expire
+      after 30 days, no business data. SSE-S3 (AES256) plus a TLS-only bucket policy and Block
+      Public Access are enabled. The CloudTrail bucket does use a customer managed KMS key.

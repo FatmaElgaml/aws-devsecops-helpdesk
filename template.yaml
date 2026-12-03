@@ -587,7 +587,7 @@ Resources:
       VpcId: !Ref Vpc
       CidrBlock: 10.20.1.0/24
       AvailabilityZone: !Select [0, !GetAZs '']
-      MapPublicIpOnLaunch: true
+      MapPublicIpOnLaunch: false
       Tags: [{ Key: Name, Value: p5-helpdesk-public-a }, { Key: Project, Value: p5-helpdesk }]
   PublicSubnetB:
     Type: AWS::EC2::Subnet
@@ -595,7 +595,7 @@ Resources:
       VpcId: !Ref Vpc
       CidrBlock: 10.20.2.0/24
       AvailabilityZone: !Select [1, !GetAZs '']
-      MapPublicIpOnLaunch: true
+      MapPublicIpOnLaunch: false
       Tags: [{ Key: Name, Value: p5-helpdesk-public-b }, { Key: Project, Value: p5-helpdesk }]
   PublicRouteTable:
     Type: AWS::EC2::RouteTable
