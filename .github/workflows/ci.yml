@@ -54,7 +54,17 @@ jobs:
       security-events: write
     steps:
       - uses: actions/checkout@v4
-      - name: Trivy filesystem scan - dependencies, misconfigurations, secrets in files
+      - name: Trivy filesystem scan - SARIF report (never fails, feeds the Security tab)
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          scan-type: fs
+          scanners: vuln,misconfig,secret
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '0'
+          format: sarif
+          output: trivy-fs.sarif
+      - name: Trivy filesystem scan - gate (prints findings in the log, fails on HIGH/CRITICAL)
         uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
         with:
           scan-type: fs
@@ -62,8 +72,8 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: '1'
-          format: sarif
-          output: trivy-fs.sarif
+          format: table
+          skip-setup-trivy: true
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: trivy-fs-sarif, path: trivy-fs.sarif }
@@ -104,7 +114,16 @@ jobs:
           tags: p5-helpdesk-worker:${{ github.sha }}
           outputs: type=docker,dest=/tmp/worker-image.tar
       - run: docker load --input /tmp/worker-image.tar
-      - name: Trivy image scan - fail on high or critical with a fix available
+      - name: Trivy image scan - report file (never fails)
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          image-ref: p5-helpdesk-worker:${{ github.sha }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '0'
+          format: table
+          output: trivy-image.txt
+      - name: Trivy image scan - gate (prints findings in the log, fails on HIGH/CRITICAL with a fix)
         uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
         with:
           image-ref: p5-helpdesk-worker:${{ github.sha }}
@@ -112,7 +131,7 @@ jobs:
           ignore-unfixed: true
           exit-code: '1'
           format: table
-          output: trivy-image.txt
+          skip-setup-trivy: true
       - name: Software bill of materials (CycloneDX)
         if: always()
         uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
