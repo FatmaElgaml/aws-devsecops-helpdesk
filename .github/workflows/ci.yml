@@ -55,7 +55,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Trivy filesystem scan - dependencies, misconfigurations, secrets in files
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
         with:
           scan-type: fs
           scanners: vuln,misconfig,secret
@@ -105,7 +105,7 @@ jobs:
           outputs: type=docker,dest=/tmp/worker-image.tar
       - run: docker load --input /tmp/worker-image.tar
       - name: Trivy image scan - fail on high or critical with a fix available
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
         with:
           image-ref: p5-helpdesk-worker:${{ github.sha }}
           severity: HIGH,CRITICAL
@@ -115,7 +115,7 @@ jobs:
           output: trivy-image.txt
       - name: Software bill of materials (CycloneDX)
         if: always()
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
         with:
           image-ref: p5-helpdesk-worker:${{ github.sha }}
           format: cyclonedx

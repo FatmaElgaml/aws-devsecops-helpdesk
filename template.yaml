@@ -450,7 +450,6 @@ Resources:
 
   TicketsFunction:
     Type: AWS::Serverless::Function
-    DependsOn: TicketsLogGroup
     Properties:
       FunctionName: p5-helpdesk-tickets
       Handler: tickets.app.lambda_handler
@@ -498,7 +497,6 @@ Resources:
 
   CommentsFunction:
     Type: AWS::Serverless::Function
-    DependsOn: CommentsLogGroup
     Properties:
       FunctionName: p5-helpdesk-comments
       Handler: comments.app.lambda_handler
@@ -533,7 +531,6 @@ Resources:
 
   AttachmentsFunction:
     Type: AWS::Serverless::Function
-    DependsOn: AttachmentsLogGroup
     Properties:
       FunctionName: p5-helpdesk-attachments
       Handler: attachments.app.lambda_handler
