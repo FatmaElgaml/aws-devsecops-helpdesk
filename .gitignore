@@ -1,0 +1,32 @@
+# --- build and tooling output
+.aws-sam/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+*.tar
+.DS_Store
+Thumbs.db
+
+# --- secrets and keys: never commit
+.env
+.env.*
+*.pem
+*.key
+samconfig.local.toml
+
+# --- Postman: environments and globals hold live tokens
+*.postman_environment.json
+*.postman_globals.json
+postman/*.env.json
+
+# --- scan reports created by running the tools locally (the pipeline keeps its own)
+*.sarif
+sbom*.json
+trivy-*.txt
+test-report.xml
+
+# --- evidence: screenshots and exports can show account IDs, e-mails, tokens.
+# Ignored by default. To publish one deliberately: blur it, then `git add -f <file>`.
+docs/evidence/*
+!docs/evidence/.gitkeep

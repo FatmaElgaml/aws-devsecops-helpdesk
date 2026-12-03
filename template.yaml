@@ -1,0 +1,968 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  p5-helpdesk - Secure IT Helpdesk ticketing system (DEPI AWS Track, Project 5).
+  One SAM template, one region, one environment. Account baseline lives in baseline.yaml.
+
+Parameters:
+  AlarmEmail:
+    Type: String
+    Description: Team e-mail that receives alarms (confirm the SNS subscription after deploy).
+  ChatSecretArn:
+    Type: String
+    Description: ARN of the Secrets Manager secret that holds the chat webhook URL (plain string).
+  SenderEmail:
+    Type: String
+    Default: ''
+    Description: Verified SES sender address. Leave empty to skip e-mail (cut-list item 3).
+  TableName:
+    Type: String
+    Default: p5-helpdesk-tickets
+  WorkerRepositoryName:
+    Type: String
+    Default: p5-helpdesk-worker
+    Description: ECR repository created by baseline.yaml.
+  WorkerImageTag:
+    Type: String
+    Default: latest
+    Description: Immutable tag pushed by the pipeline (the commit SHA).
+  WorkerDesiredCount:
+    Type: Number
+    Default: 0
+    Description: Keep 0 until the first image is in ECR, then set 1.
+  SigningProfileArn:
+    Type: String
+    Default: ''
+    Description: AWS Signer profile VERSION ARN. When set, Lambda code signing is enforced.
+  CallbackUrl:
+    Type: String
+    Default: https://oauth.pstmn.io/v1/callback
+  RateLimitPer5Min:
+    Type: Number
+    Default: 500
+    MinValue: 10
+    Description: WAF rate-based rule - requests per IP per 5 minutes.
+  EnableFlowLogs:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+
+Conditions:
+  HasSigning: !Not [!Equals [!Ref SigningProfileArn, '']]
+  HasWorker: !Not [!Equals [!Ref WorkerDesiredCount, 0]]
+  FlowLogsOn: !Equals [!Ref EnableFlowLogs, 'true']
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64]
+    CodeUri: functions/
+    Timeout: 10
+    MemorySize: 256
+    Tracing: Active
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref TableName
+        EVENT_QUEUE_URL: !Ref EventsQueue
+        BUCKET_NAME: !Ref AttachmentsBucket
+    Tags:
+      Project: p5-helpdesk
+      Env: demo
+
+Resources:
+  # ============================================================ Encryption key (C4)
+  ProjectKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: p5-helpdesk project key (table, queue, bucket, topic, backups)
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowAlarmsAndRulesToPublishToEncryptedTopic
+            Effect: Allow
+            Principal:
+              Service: [cloudwatch.amazonaws.com, events.amazonaws.com]
+            Action: ['kms:GenerateDataKey*', 'kms:Decrypt']
+            Resource: '*'
+      Tags:
+        - { Key: Project, Value: p5-helpdesk }
+  ProjectKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: alias/p5-helpdesk
+      TargetKeyId: !Ref ProjectKey
+
+  # ============================================================ Data (C4)
+  TicketsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Ref TableName
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: true   # teardown.sh switches it off first
+      AttributeDefinitions:
+        - { AttributeName: PK, AttributeType: S }
+        - { AttributeName: SK, AttributeType: S }
+        - { AttributeName: GSI1PK, AttributeType: S }
+        - { AttributeName: GSI1SK, AttributeType: S }
+        - { AttributeName: GSI2PK, AttributeType: S }
+        - { AttributeName: GSI2SK, AttributeType: S }
+      KeySchema:
+        - { AttributeName: PK, KeyType: HASH }
+        - { AttributeName: SK, KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1   # queue view
+          KeySchema:
+            - { AttributeName: GSI1PK, KeyType: HASH }
+            - { AttributeName: GSI1SK, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+        - IndexName: GSI2   # owner view
+          KeySchema:
+            - { AttributeName: GSI2PK, KeyType: HASH }
+            - { AttributeName: GSI2SK, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !GetAtt ProjectKey.Arn
+      Tags:
+        - { Key: Project, Value: p5-helpdesk }
+        - { Key: Env, Value: demo }
+
+  AttachmentsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - BucketKeyEnabled: true
+            ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt ProjectKey.Arn
+      VersioningConfiguration: { Status: Enabled }
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-after-90-days
+            Status: Enabled
+            ExpirationInDays: 90
+            NoncurrentVersionExpiration: { NoncurrentDays: 30 }
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 }
+      Tags:
+        - { Key: Project, Value: p5-helpdesk }
+        - { Key: Env, Value: demo }
+
+  AttachmentsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AttachmentsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt AttachmentsBucket.Arn, !Sub '${AttachmentsBucket.Arn}/*']
+            Condition: { Bool: { 'aws:SecureTransport': 'false' } }
+          - Sid: BlockUnscannedOrInfectedFiles    # SR-06: only NO_THREATS_FOUND can be read
+            Effect: Deny
+            Principal: '*'
+            Action: ['s3:GetObject', 's3:GetObjectVersion']
+            Resource: !Sub '${AttachmentsBucket.Arn}/*'
+            Condition:
+              StringNotEquals:
+                's3:ExistingObjectTag/GuardDutyMalwareScanStatus': NO_THREATS_FOUND
+              ArnNotEquals:
+                'aws:PrincipalArn': !GetAtt GuardDutyMalwareRole.Arn
+          - Sid: OnlyGuardDutyWritesTags          # a forged tag cannot unlock a file
+            Effect: Deny
+            Principal: '*'
+            Action: ['s3:PutObjectTagging', 's3:PutObjectVersionTagging']
+            Resource: !Sub '${AttachmentsBucket.Arn}/*'
+            Condition:
+              ArnNotEquals:
+                'aws:PrincipalArn': !GetAtt GuardDutyMalwareRole.Arn
+
+  GuardDutyMalwareRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: malware-protection-plan.guardduty.amazonaws.com }
+            Action: 'sts:AssumeRole'
+      Policies:
+        - PolicyName: malware-protection-s3
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ManagedRule
+                Effect: Allow
+                Action: ['events:PutRule', 'events:DeleteRule', 'events:PutTargets', 'events:RemoveTargets']
+                Resource: !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/DO-NOT-DELETE-AmazonGuardDutyMalwareProtectionS3*'
+                Condition:
+                  StringLike: { 'events:ManagedBy': malware-protection-plan.guardduty.amazonaws.com }
+              - Sid: ManagedRuleRead
+                Effect: Allow
+                Action: ['events:DescribeRule', 'events:ListTargetsByRule']
+                Resource: !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/DO-NOT-DELETE-AmazonGuardDutyMalwareProtectionS3*'
+              - Sid: BucketNotifications
+                Effect: Allow
+                Action: ['s3:PutBucketNotification', 's3:GetBucketNotification', 's3:PutBucketOwnershipControls', 's3:GetBucketLocation', 's3:ListBucket']
+                Resource: !GetAtt AttachmentsBucket.Arn
+              - Sid: ReadAndTagObjects
+                Effect: Allow
+                Action: ['s3:GetObject', 's3:GetObjectVersion', 's3:GetObjectTagging', 's3:GetObjectVersionTagging', 's3:PutObjectTagging', 's3:PutObjectVersionTagging']
+                Resource: !Sub '${AttachmentsBucket.Arn}/*'
+              - Sid: Kms
+                Effect: Allow
+                Action: ['kms:Decrypt', 'kms:GenerateDataKey', 'kms:DescribeKey']
+                Resource: !GetAtt ProjectKey.Arn
+
+  MalwareProtectionPlan:
+    Type: AWS::GuardDuty::MalwareProtectionPlan
+    Properties:
+      Role: !GetAtt GuardDutyMalwareRole.Arn
+      ProtectedResource:
+        S3Bucket:
+          BucketName: !Ref AttachmentsBucket
+      Actions:
+        Tagging: { Status: ENABLED }
+      Tags:
+        - { Key: Project, Value: p5-helpdesk }
+
+  # ============================================================ Messaging (C5)
+  EventsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: p5-helpdesk-events-dlq
+      KmsMasterKeyId: !GetAtt ProjectKey.Arn
+      MessageRetentionPeriod: 1209600
+
+  EventsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: p5-helpdesk-events
+      KmsMasterKeyId: !GetAtt ProjectKey.Arn
+      VisibilityTimeout: 60
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt EventsDeadLetterQueue.Arn
+        maxReceiveCount: 3
+
+  # ============================================================ Identity (C1)
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: p5-helpdesk-users
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      MfaConfiguration: 'ON'
+      EnabledMfas: [SOFTWARE_TOKEN_MFA]
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true   # no self-registration
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          TemporaryPasswordValidityDays: 3
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - { Name: verified_email, Priority: 1 }
+      Schema:
+        - Name: queue
+          AttributeDataType: String
+          Mutable: true
+          StringAttributeConstraints: { MinLength: '1', MaxLength: '20' }
+      UserPoolTags:
+        Project: p5-helpdesk
+
+  GroupEmployees:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties: { GroupName: Employees, UserPoolId: !Ref UserPool }
+  GroupAgents:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties: { GroupName: Agents, UserPoolId: !Ref UserPool }
+  GroupAdmins:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties: { GroupName: Admins, UserPoolId: !Ref UserPool }
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: postman
+      GenerateSecret: false              # public client, PKCE
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email, profile]
+      CallbackURLs: [!Ref CallbackUrl]
+      SupportedIdentityProviders: [COGNITO]
+      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      IdTokenValidity: 60
+      AccessTokenValidity: 60
+      RefreshTokenValidity: 1
+      TokenValidityUnits: { IdToken: minutes, AccessToken: minutes, RefreshToken: days }
+      ReadAttributes: [email, email_verified, 'custom:queue']
+      WriteAttributes: [name]            # custom:queue is NOT writable by the app client
+
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      UserPoolId: !Ref UserPool
+      Domain: !Sub 'p5-helpdesk-${AWS::AccountId}'
+
+  # ============================================================ Edge (C2): API Gateway + WAF
+  HelpdeskApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: p5-helpdesk-api
+      StageName: prod
+      TracingEnabled: true
+      Auth:
+        DefaultAuthorizer: CognitoAuthorizer
+        AddDefaultAuthorizerToCorsPreflight: false
+        Authorizers:
+          CognitoAuthorizer:
+            UserPoolArn: !GetAtt UserPool.Arn
+            Identity: { Header: Authorization }
+      MethodSettings:
+        - HttpMethod: '*'
+          ResourcePath: '/*'
+          ThrottlingRateLimit: 20
+          ThrottlingBurstLimit: 40
+          MetricsEnabled: true
+      Models:
+        CreateTicket:
+          type: object
+          required: [title, description, queue, priority]
+          additionalProperties: false
+          properties:
+            title: { type: string, minLength: 5, maxLength: 120 }
+            description: { type: string, minLength: 1, maxLength: 4000 }
+            queue: { type: string, enum: [HARDWARE, SOFTWARE, NETWORK, ACCESS] }
+            priority: { type: string, enum: [LOW, MEDIUM, HIGH, URGENT] }
+        PatchTicket:
+          type: object
+          minProperties: 1
+          additionalProperties: false
+          properties:
+            status: { type: string, enum: [OPEN, IN_PROGRESS, RESOLVED, CLOSED] }
+            assigneeSub: { type: string, minLength: 36, maxLength: 36 }
+        CreateComment:
+          type: object
+          required: [body]
+          additionalProperties: false
+          properties:
+            body: { type: string, minLength: 1, maxLength: 2000 }
+        CreateAttachment:
+          type: object
+          required: [fileName, contentType, size]
+          additionalProperties: false
+          properties:
+            fileName: { type: string, minLength: 1, maxLength: 100 }
+            contentType: { type: string, maxLength: 100 }
+            size: { type: integer, minimum: 1, maximum: 10485760 }
+
+  ApiWebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    DependsOn: HelpdeskApiprodStage     # SAM names the stage resource <ApiId><StageName>Stage
+    Properties:
+      ResourceArn: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/restapis/${HelpdeskApi}/stages/prod'
+      WebACLArn: !GetAtt ApiWebAcl.Arn
+
+  ApiWebAcl:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: p5-helpdesk-waf
+      Scope: REGIONAL
+      DefaultAction: { Allow: {} }
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: p5-helpdesk-waf
+      Rules:
+        - Name: rate-limit-per-ip
+          Priority: 0
+          Action: { Block: {} }
+          Statement:
+            RateBasedStatement: { Limit: !Ref RateLimitPer5Min, AggregateKeyType: IP }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: rate-limit-per-ip }
+        - Name: aws-common-rules
+          Priority: 1
+          OverrideAction: { None: {} }
+          Statement:
+            ManagedRuleGroupStatement: { VendorName: AWS, Name: AWSManagedRulesCommonRuleSet }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: aws-common-rules }
+        - Name: aws-known-bad-inputs
+          Priority: 2
+          OverrideAction: { None: {} }
+          Statement:
+            ManagedRuleGroupStatement: { VendorName: AWS, Name: AWSManagedRulesKnownBadInputsRuleSet }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: aws-known-bad-inputs }
+        - Name: aws-sqli
+          Priority: 3
+          OverrideAction: { None: {} }
+          Statement:
+            ManagedRuleGroupStatement: { VendorName: AWS, Name: AWSManagedRulesSQLiRuleSet }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: aws-sqli }
+      Tags:
+        - { Key: Project, Value: p5-helpdesk }
+
+  # ============================================================ Ticket logic (C3)
+  TicketsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /aws/lambda/p5-helpdesk-tickets, RetentionInDays: 30 }
+  CommentsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /aws/lambda/p5-helpdesk-comments, RetentionInDays: 30 }
+  AttachmentsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /aws/lambda/p5-helpdesk-attachments, RetentionInDays: 30 }
+
+  CodeSigning:
+    Type: AWS::Lambda::CodeSigningConfig
+    Condition: HasSigning
+    Properties:
+      Description: Only code signed by the project profile may be deployed
+      AllowedPublishers:
+        SigningProfileVersionArns: [!Ref SigningProfileArn]
+      CodeSigningPolicies:
+        UntrustedArtifactOnDeployment: Enforce
+
+  TicketsFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: TicketsLogGroup
+    Properties:
+      FunctionName: p5-helpdesk-tickets
+      Handler: tickets.app.lambda_handler
+      CodeSigningConfigArn: !If [HasSigning, !Ref CodeSigning, !Ref 'AWS::NoValue']
+      LoggingConfig: { LogGroup: !Ref TicketsLogGroup }
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem', 'dynamodb:Query']
+              Resource: [!GetAtt TicketsTable.Arn, !Sub '${TicketsTable.Arn}/index/*']
+            - Sid: AuditItemsAreAddOnly
+              Effect: Deny
+              Action: ['dynamodb:UpdateItem', 'dynamodb:DeleteItem']
+              Resource: !GetAtt TicketsTable.Arn
+              Condition:
+                ForAnyValue:StringLike: { 'dynamodb:LeadingKeys': ['AUDIT#*'] }
+            - Effect: Allow
+              Action: 'sqs:SendMessage'
+              Resource: !GetAtt EventsQueue.Arn
+            - Effect: Allow
+              Action: ['kms:Decrypt', 'kms:GenerateDataKey', 'kms:DescribeKey']
+              Resource: !GetAtt ProjectKey.Arn
+      Events:
+        CreateTicket:
+          Type: Api
+          Properties:
+            RestApiId: !Ref HelpdeskApi
+            Path: /tickets
+            Method: POST
+            RequestModel: { Model: CreateTicket, Required: true, ValidateBody: true }
+        ListTickets:
+          Type: Api
+          Properties: { RestApiId: !Ref HelpdeskApi, Path: /tickets, Method: GET }
+        GetTicket:
+          Type: Api
+          Properties: { RestApiId: !Ref HelpdeskApi, Path: '/tickets/{id}', Method: GET }
+        PatchTicket:
+          Type: Api
+          Properties:
+            RestApiId: !Ref HelpdeskApi
+            Path: '/tickets/{id}'
+            Method: PATCH
+            RequestModel: { Model: PatchTicket, Required: true, ValidateBody: true }
+
+  CommentsFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: CommentsLogGroup
+    Properties:
+      FunctionName: p5-helpdesk-comments
+      Handler: comments.app.lambda_handler
+      CodeSigningConfigArn: !If [HasSigning, !Ref CodeSigning, !Ref 'AWS::NoValue']
+      LoggingConfig: { LogGroup: !Ref CommentsLogGroup }
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow       # read items; add comment and audit items; cannot update tickets
+              Action: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:Query']
+              Resource: !GetAtt TicketsTable.Arn
+            - Sid: AuditItemsAreAddOnly
+              Effect: Deny
+              Action: ['dynamodb:UpdateItem', 'dynamodb:DeleteItem']
+              Resource: !GetAtt TicketsTable.Arn
+              Condition:
+                ForAnyValue:StringLike: { 'dynamodb:LeadingKeys': ['AUDIT#*'] }
+            - Effect: Allow
+              Action: 'sqs:SendMessage'
+              Resource: !GetAtt EventsQueue.Arn
+            - Effect: Allow
+              Action: ['kms:Decrypt', 'kms:GenerateDataKey', 'kms:DescribeKey']
+              Resource: !GetAtt ProjectKey.Arn
+      Events:
+        AddComment:
+          Type: Api
+          Properties:
+            RestApiId: !Ref HelpdeskApi
+            Path: '/tickets/{id}/comments'
+            Method: POST
+            RequestModel: { Model: CreateComment, Required: true, ValidateBody: true }
+
+  AttachmentsFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: AttachmentsLogGroup
+    Properties:
+      FunctionName: p5-helpdesk-attachments
+      Handler: attachments.app.lambda_handler
+      CodeSigningConfigArn: !If [HasSigning, !Ref CodeSigning, !Ref 'AWS::NoValue']
+      LoggingConfig: { LogGroup: !Ref AttachmentsLogGroup }
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:Query']
+              Resource: !GetAtt TicketsTable.Arn
+            - Sid: AuditItemsAreAddOnly
+              Effect: Deny
+              Action: ['dynamodb:UpdateItem', 'dynamodb:DeleteItem']
+              Resource: !GetAtt TicketsTable.Arn
+              Condition:
+                ForAnyValue:StringLike: { 'dynamodb:LeadingKeys': ['AUDIT#*'] }
+            - Effect: Allow       # sign uploads/downloads under attachments/*, read tags. No delete, no tag writes.
+              Action: ['s3:PutObject', 's3:GetObject', 's3:GetObjectTagging']
+              Resource: !Sub '${AttachmentsBucket.Arn}/attachments/*'
+            - Effect: Allow
+              Action: ['kms:Decrypt', 'kms:GenerateDataKey', 'kms:DescribeKey']
+              Resource: !GetAtt ProjectKey.Arn
+      Events:
+        CreateUpload:
+          Type: Api
+          Properties:
+            RestApiId: !Ref HelpdeskApi
+            Path: '/tickets/{id}/attachments'
+            Method: POST
+            RequestModel: { Model: CreateAttachment, Required: true, ValidateBody: true }
+        GetDownload:
+          Type: Api
+          Properties: { RestApiId: !Ref HelpdeskApi, Path: '/tickets/{id}/attachments/{fileId}', Method: GET }
+
+  # ============================================================ Network (Section 5.7) - only the worker lives here
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: p5-helpdesk-vpc }, { Key: Project, Value: p5-helpdesk }]
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{ Key: Name, Value: p5-helpdesk-igw }, { Key: Project, Value: p5-helpdesk }]
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: { VpcId: !Ref Vpc, InternetGatewayId: !Ref InternetGateway }
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: p5-helpdesk-public-a }, { Key: Project, Value: p5-helpdesk }]
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: p5-helpdesk-public-b }, { Key: Project, Value: p5-helpdesk }]
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: p5-helpdesk-public-rt }, { Key: Project, Value: p5-helpdesk }]
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  RouteAssociationA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PublicSubnetA, RouteTableId: !Ref PublicRouteTable }
+  RouteAssociationB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PublicSubnetB, RouteTableId: !Ref PublicRouteTable }
+
+  WorkerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: worker-sg
+      GroupDescription: Notification worker - no inbound, outbound TCP 443 only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress: []
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: AWS APIs and chat webhook }
+      Tags: [{ Key: Name, Value: worker-sg }, { Key: Project, Value: p5-helpdesk }]
+
+  FlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: FlowLogsOn
+    Properties: { LogGroupName: /helpdesk/vpc-flow-logs, RetentionInDays: 30 }
+  FlowLogRole:
+    Type: AWS::IAM::Role
+    Condition: FlowLogsOn
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - { Effect: Allow, Principal: { Service: vpc-flow-logs.amazonaws.com }, Action: 'sts:AssumeRole' }
+      Policies:
+        - PolicyName: write-flow-logs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['logs:CreateLogStream', 'logs:PutLogEvents', 'logs:DescribeLogStreams']
+                Resource: !GetAtt FlowLogGroup.Arn
+  VpcFlowLog:
+    Type: AWS::EC2::FlowLog
+    Condition: FlowLogsOn
+    Properties:
+      ResourceType: VPC
+      ResourceId: !Ref Vpc
+      TrafficType: ALL
+      LogDestinationType: cloud-watch-logs
+      LogGroupName: !Ref FlowLogGroup
+      DeliverLogsPermissionArn: !GetAtt FlowLogRole.Arn
+
+  # ============================================================ Notification worker (C6) - ECS Fargate
+  WorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /helpdesk/worker, RetentionInDays: 30 }
+
+  WorkerCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: p5-helpdesk
+      ClusterSettings:
+        - { Name: containerInsights, Value: enabled }
+      Tags: [{ Key: Project, Value: p5-helpdesk }]
+
+  WorkerExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - { Effect: Allow, Principal: { Service: ecs-tasks.amazonaws.com }, Action: 'sts:AssumeRole' }
+      Policies:
+        - PolicyName: pull-image-write-logs-read-one-secret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - { Effect: Allow, Action: 'ecr:GetAuthorizationToken', Resource: '*' }
+              - Effect: Allow
+                Action: ['ecr:BatchGetImage', 'ecr:GetDownloadUrlForLayer', 'ecr:BatchCheckLayerAvailability']
+                Resource: !Sub 'arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${WorkerRepositoryName}'
+              - Effect: Allow
+                Action: ['logs:CreateLogStream', 'logs:PutLogEvents']
+                Resource: !GetAtt WorkerLogGroup.Arn
+              - { Effect: Allow, Action: 'secretsmanager:GetSecretValue', Resource: !Ref ChatSecretArn }
+
+  WorkerTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - { Effect: Allow, Principal: { Service: ecs-tasks.amazonaws.com }, Action: 'sts:AssumeRole' }
+      Policies:
+        - PolicyName: read-queue-send-email
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['sqs:ReceiveMessage', 'sqs:DeleteMessage', 'sqs:ChangeMessageVisibility', 'sqs:GetQueueAttributes']
+                Resource: !GetAtt EventsQueue.Arn
+              - { Effect: Allow, Action: 'kms:Decrypt', Resource: !GetAtt ProjectKey.Arn }
+              - Effect: Allow
+                Action: 'ses:SendEmail'
+                Resource: !Sub 'arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/*'
+                Condition:
+                  StringEquals: { 'ses:FromAddress': !Ref SenderEmail }
+
+  WorkerTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: p5-helpdesk-worker
+      Cpu: '256'
+      Memory: '512'
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      ExecutionRoleArn: !GetAtt WorkerExecutionRole.Arn
+      TaskRoleArn: !GetAtt WorkerTaskRole.Arn
+      Volumes:
+        - Name: tmp
+      ContainerDefinitions:
+        - Name: worker
+          Image: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${WorkerRepositoryName}:${WorkerImageTag}'
+          Essential: true
+          ReadonlyRootFilesystem: true
+          User: '10001'
+          MountPoints:
+            - { SourceVolume: tmp, ContainerPath: /tmp, ReadOnly: false }
+          LinuxParameters:
+            InitProcessEnabled: true
+            Capabilities: { Drop: [ALL] }
+          Environment:
+            - { Name: QUEUE_URL, Value: !Ref EventsQueue }
+            - { Name: SENDER_EMAIL, Value: !Ref SenderEmail }
+            - { Name: AWS_DEFAULT_REGION, Value: !Ref 'AWS::Region' }
+          Secrets:
+            - { Name: CHAT_WEBHOOK_URL, ValueFrom: !Ref ChatSecretArn }   # injected at start, never in the image
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref WorkerLogGroup
+              awslogs-region: !Ref 'AWS::Region'
+              awslogs-stream-prefix: worker
+
+  WorkerService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: p5-helpdesk-worker
+      Cluster: !Ref WorkerCluster
+      LaunchType: FARGATE
+      DesiredCount: !Ref WorkerDesiredCount
+      TaskDefinition: !Ref WorkerTaskDefinition
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED       # no NAT gateway; the security group still allows no inbound
+          Subnets: [!Ref PublicSubnetA, !Ref PublicSubnetB]
+          SecurityGroups: [!Ref WorkerSecurityGroup]
+      Tags:
+        - { Key: Project, Value: p5-helpdesk }
+
+  # ============================================================ Alarms (C8)
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: p5-helpdesk-alarms
+      KmsMasterKeyId: !GetAtt ProjectKey.Arn
+      Subscription:
+        - { Protocol: email, Endpoint: !Ref AlarmEmail }
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowEventBridgeAndCloudWatch
+            Effect: Allow
+            Principal:
+              Service: [events.amazonaws.com, cloudwatch.amazonaws.com]
+            Action: 'sns:Publish'
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref 'AWS::AccountId' }
+
+  ApiServerErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: p5-helpdesk-api-5xx
+      AlarmDescription: More than 5 server errors in 5 minutes
+      Namespace: AWS/ApiGateway
+      MetricName: 5XXError
+      Dimensions: [{ Name: ApiName, Value: p5-helpdesk-api }, { Name: Stage, Value: prod }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+  WafBlockSpikeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: p5-helpdesk-waf-block-spike
+      AlarmDescription: More than 100 blocked requests in 5 minutes
+      Namespace: AWS/WAFV2
+      MetricName: BlockedRequests
+      Dimensions:
+        - { Name: WebACL, Value: p5-helpdesk-waf }
+        - { Name: Rule, Value: ALL }
+        - { Name: Region, Value: !Ref 'AWS::Region' }
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 100
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+  DeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: p5-helpdesk-dlq-not-empty
+      AlarmDescription: At least one message reached the dead-letter queue
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !GetAtt EventsDeadLetterQueue.QueueName }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+  WorkerDownAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasWorker
+    Properties:
+      AlarmName: p5-helpdesk-worker-down
+      AlarmDescription: Fewer than 1 running worker task for 5 minutes
+      Namespace: ECS/ContainerInsights
+      MetricName: RunningTaskCount
+      Dimensions:
+        - { Name: ClusterName, Value: !Ref WorkerCluster }
+        - { Name: ServiceName, Value: !GetAtt WorkerService.Name }
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  MalwareFoundRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: p5-helpdesk-malware-found
+      Description: GuardDuty found malware in an attachment (playbook IR-2)
+      EventPattern:
+        source: [aws.guardduty]
+        detail-type: [GuardDuty Malware Protection Object Scan Result]
+        detail:
+          scanResultDetails:
+            scanResultStatus: [THREATS_FOUND]
+      Targets:
+        - { Id: alarm-topic, Arn: !Ref AlarmTopic }
+  GuardDutyFindingRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: p5-helpdesk-guardduty-high
+      Description: GuardDuty finding with severity 7 or higher (playbooks IR-1 / IR-3)
+      EventPattern:
+        source: [aws.guardduty]
+        detail-type: [GuardDuty Finding]
+        detail:
+          severity: [{ numeric: ['>=', 7] }]
+      Targets:
+        - { Id: alarm-topic, Arn: !Ref AlarmTopic }
+
+  # ============================================================ Backup (C8)
+  BackupVault:
+    Type: AWS::Backup::BackupVault
+    Properties:
+      BackupVaultName: p5-helpdesk-vault
+      EncryptionKeyArn: !GetAtt ProjectKey.Arn
+  BackupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - { Effect: Allow, Principal: { Service: backup.amazonaws.com }, Action: 'sts:AssumeRole' }
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForBackup'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForRestores'
+      Policies:
+        - PolicyName: use-project-key
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['kms:Decrypt', 'kms:GenerateDataKey', 'kms:DescribeKey', 'kms:CreateGrant']
+                Resource: !GetAtt ProjectKey.Arn
+  BackupPlan:
+    Type: AWS::Backup::BackupPlan
+    Properties:
+      BackupPlan:
+        BackupPlanName: p5-helpdesk-daily
+        BackupPlanRule:
+          - RuleName: daily-7-days
+            TargetBackupVault: !Ref BackupVault
+            ScheduleExpression: cron(0 2 * * ? *)
+            StartWindowMinutes: 60
+            CompletionWindowMinutes: 180
+            Lifecycle: { DeleteAfterDays: 7 }
+  BackupSelection:
+    Type: AWS::Backup::BackupSelection
+    Properties:
+      BackupPlanId: !Ref BackupPlan
+      BackupSelection:
+        SelectionName: tickets-table
+        IamRoleArn: !GetAtt BackupRole.Arn
+        Resources: [!GetAtt TicketsTable.Arn]
+
+  # ============================================================ Dashboard (C8)
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: p5-helpdesk
+      DashboardBody: !Sub |
+        {"widgets":[
+          {"type":"metric","x":0,"y":0,"width":12,"height":6,"properties":{"title":"API requests, 4xx, 5xx","region":"${AWS::Region}","stat":"Sum","period":300,"metrics":[["AWS/ApiGateway","Count","ApiName","p5-helpdesk-api","Stage","prod"],[".","4XXError",".",".",".","."],[".","5XXError",".",".",".","."]]}},
+          {"type":"metric","x":12,"y":0,"width":12,"height":6,"properties":{"title":"API latency p95","region":"${AWS::Region}","stat":"p95","period":300,"metrics":[["AWS/ApiGateway","Latency","ApiName","p5-helpdesk-api","Stage","prod"]]}},
+          {"type":"metric","x":0,"y":6,"width":12,"height":6,"properties":{"title":"Lambda errors, throttles","region":"${AWS::Region}","stat":"Sum","period":300,"metrics":[["AWS/Lambda","Errors","FunctionName","p5-helpdesk-tickets"],[".",".",".","p5-helpdesk-comments"],[".",".",".","p5-helpdesk-attachments"],[".","Throttles",".","p5-helpdesk-tickets"]]}},
+          {"type":"metric","x":12,"y":6,"width":12,"height":6,"properties":{"title":"Lambda duration (avg)","region":"${AWS::Region}","stat":"Average","period":300,"metrics":[["AWS/Lambda","Duration","FunctionName","p5-helpdesk-tickets"],[".",".",".","p5-helpdesk-comments"],[".",".",".","p5-helpdesk-attachments"]]}},
+          {"type":"metric","x":0,"y":12,"width":12,"height":6,"properties":{"title":"WAF allowed vs blocked","region":"${AWS::Region}","stat":"Sum","period":300,"metrics":[["AWS/WAFV2","AllowedRequests","WebACL","p5-helpdesk-waf","Rule","ALL","Region","${AWS::Region}"],[".","BlockedRequests",".",".",".",".",".","."]]}},
+          {"type":"metric","x":12,"y":12,"width":12,"height":6,"properties":{"title":"Event queue and dead-letter queue","region":"${AWS::Region}","stat":"Maximum","period":60,"metrics":[["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","p5-helpdesk-events"],[".","ApproximateAgeOfOldestMessage",".","."],[".","ApproximateNumberOfMessagesVisible",".","p5-helpdesk-events-dlq"]]}},
+          {"type":"metric","x":0,"y":18,"width":24,"height":6,"properties":{"title":"Worker CPU, memory, running tasks","region":"${AWS::Region}","stat":"Average","period":60,"metrics":[["ECS/ContainerInsights","CpuUtilized","ClusterName","p5-helpdesk","ServiceName","p5-helpdesk-worker"],[".","MemoryUtilized",".",".",".","."],[".","RunningTaskCount",".",".",".","."]]}}
+        ]}
+
+Outputs:
+  ApiUrl:
+    Value: !Sub 'https://${HelpdeskApi}.execute-api.${AWS::Region}.amazonaws.com/prod'
+  TableName:
+    Value: !Ref TicketsTable
+  BucketName:
+    Value: !Ref AttachmentsBucket
+  QueueUrl:
+    Value: !Ref EventsQueue
+  AlarmTopicArn:
+    Value: !Ref AlarmTopic
+  KmsKeyArn:
+    Value: !GetAtt ProjectKey.Arn
+  UserPoolId:
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Value: !Ref UserPoolClient
+  HostedUiDomain:
+    Value: !Sub 'https://p5-helpdesk-${AWS::AccountId}.auth.${AWS::Region}.amazoncognito.com'

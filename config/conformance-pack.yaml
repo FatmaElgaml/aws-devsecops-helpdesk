@@ -1,0 +1,88 @@
+################################################################################
+# p5-helpdesk AWS Config conformance pack (Brief Week 4: "Config conformance packs").
+# Deploy:
+#   aws configservice put-conformance-pack --conformance-pack-name p5-helpdesk \
+#     --template-body file://config/conformance-pack.yaml
+# AWS Config must be recording first (console: Config -> Get started -> record all resources).
+################################################################################
+Resources:
+  S3NoPublicRead:
+    Type: AWS::Config::ConfigRule
+    Properties:
+      ConfigRuleName: p5-s3-bucket-public-read-prohibited
+      Source: { Owner: AWS, SourceIdentifier: S3_BUCKET_PUBLIC_READ_PROHIBITED }
+  S3NoPublicWrite:
+    Type: AWS::Config::ConfigRule
+    Properties:
+      ConfigRuleName: p5-s3-bucket-public-write-prohibited
+      Source: { Owner: AWS, SourceIdentifier: S3_BUCKET_PUBLIC_WRITE_PROHIBITED }
+  S3TlsOnly:
+    Type: AWS::Config::ConfigRule
+    Properties:
+      ConfigRuleName: p5-s3-bucket-ssl-requests-only
+      Source: { Owner: AWS, SourceIdentifier: S3_BUCKET_SSL_REQUESTS_ONLY }
+  S3Encrypted:
+    Type: AWS::Config::ConfigRule
+    Properties:
+      ConfigRuleName: p5-s3-default-encryption-kms
+      Source: { Owner: AWS, SourceIdentifier: S3_DEFAULT_ENCRYPTION_KMS }
+  S3Versioning:
+    Type: AWS::Config::ConfigRule
+    Properties:
+      ConfigRuleName: p5-s3-bucket-versioning-enabled
+      Source: { Owner: AWS, SourceIdentifier: S3_BUCKET_VERSIONING_ENABLED }
+  DynamoPitr:
+    Type: AWS::Config::ConfigRule
+    Properties:
+      ConfigRuleName: p5-dynamodb-pitr-enabled
+      Source: { Owner: AWS, SourceIdentifier: DYNAMODB_PITR_ENABLED }
+  DynamoEncrypted:
+    Type: AWS::Config::ConfigRule
+    Properties:
+      ConfigRuleName: p5-dynamodb-table-encrypted-kms
+      Source: { Owner: AWS, SourceIdentifier: DYNAMODB_TABLE_ENCRYPTED_KMS }
+  LambdaNoPublicAccess:
+    Type: AWS::Config::ConfigRule
+    Properties:
+      ConfigRuleName: p5-lambda-function-public-access-prohibited
+      Source: { Owner: AWS, SourceIdentifier: LAMBDA_FUNCTION_PUBLIC_ACCESS_PROHIBITED }
+  ApiGatewayHasWaf:
+    Type: AWS::Config::ConfigRule
+    Properties:
+      ConfigRuleName: p5-api-gw-associated-with-waf
+      Source: { Owner: AWS, SourceIdentifier: API_GW_ASSOCIATED_WITH_WAF }
+  CloudTrailOn:
+    Type: AWS::Config::ConfigRule
+    Properties:
+      ConfigRuleName: p5-cloud-trail-enabled
+      Source: { Owner: AWS, SourceIdentifier: CLOUD_TRAIL_ENABLED }
+  GuardDutyOn:
+    Type: AWS::Config::ConfigRule
+    Properties:
+      ConfigRuleName: p5-guardduty-enabled-centralized
+      Source: { Owner: AWS, SourceIdentifier: GUARDDUTY_ENABLED_CENTRALIZED }
+  KmsRotation:
+    Type: AWS::Config::ConfigRule
+    Properties:
+      ConfigRuleName: p5-cmk-backing-key-rotation-enabled
+      Source: { Owner: AWS, SourceIdentifier: CMK_BACKING_KEY_ROTATION_ENABLED }
+  RootMfa:
+    Type: AWS::Config::ConfigRule
+    Properties:
+      ConfigRuleName: p5-root-account-mfa-enabled
+      Source: { Owner: AWS, SourceIdentifier: ROOT_ACCOUNT_MFA_ENABLED }
+  NoAdminPolicyForUsers:
+    Type: AWS::Config::ConfigRule
+    Properties:
+      ConfigRuleName: p5-iam-user-no-policies-check
+      Source: { Owner: AWS, SourceIdentifier: IAM_USER_NO_POLICIES_CHECK }
+  EcrScanOnPush:
+    Type: AWS::Config::ConfigRule
+    Properties:
+      ConfigRuleName: p5-ecr-private-image-scanning-enabled
+      Source: { Owner: AWS, SourceIdentifier: ECR_PRIVATE_IMAGE_SCANNING_ENABLED }
+  SgNoOpenSsh:
+    Type: AWS::Config::ConfigRule
+    Properties:
+      ConfigRuleName: p5-restricted-ssh
+      Source: { Owner: AWS, SourceIdentifier: INCOMING_SSH_DISABLED }

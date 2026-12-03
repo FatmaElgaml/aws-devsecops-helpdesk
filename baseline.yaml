@@ -1,0 +1,267 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  p5-helpdesk account baseline - deploy ONCE, before the application stack.
+  GitHub OIDC trust + deploy role, CloudFormation execution role, ECR repository, SAM artifact
+  bucket, AWS Signer profile, CloudTrail, GuardDuty detector and a budget alert.
+  AWS Config and the conformance pack are enabled from the console (see RUNBOOK.md).
+
+Parameters:
+  GitHubRepo:
+    Type: String
+    Description: 'GitHub repository allowed to deploy, as owner/name (example: my-team/p5-helpdesk).'
+  BudgetEmail:
+    Type: String
+    Description: Where the budget alert goes.
+  BudgetUsd:
+    Type: Number
+    Default: 20
+  CreateOidcProvider:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Set false if this account already has the GitHub OIDC provider (only one is allowed).
+  CreateGuardDutyDetector:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Set false if GuardDuty is already enabled in this region.
+  WorkerRepositoryName:
+    Type: String
+    Default: p5-helpdesk-worker
+
+Conditions:
+  NewOidcProvider: !Equals [!Ref CreateOidcProvider, 'true']
+  NewDetector: !Equals [!Ref CreateGuardDutyDetector, 'true']
+
+Resources:
+  # ---------------------------------------------------------------- GitHub -> AWS without stored keys
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: NewOidcProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  GitHubDeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: github-deploy-role
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If
+                - NewOidcProvider
+                - !Ref GitHubOidcProvider     # Ref returns the provider ARN; also creates the dependency
+                - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com'
+            Action: 'sts:AssumeRoleWithWebIdentity'
+            Condition:
+              StringEquals:
+                'token.actions.githubusercontent.com:aud': sts.amazonaws.com
+                'token.actions.githubusercontent.com:sub': !Sub 'repo:${GitHubRepo}:ref:refs/heads/main'   # main branch of this repo only
+      Policies:
+        - PolicyName: deploy-p5-helpdesk
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: DeployTheAppStackOnly
+                Effect: Allow
+                Action:
+                  - cloudformation:CreateStack
+                  - cloudformation:UpdateStack
+                  - cloudformation:DescribeStacks
+                  - cloudformation:DescribeStackEvents
+                  - cloudformation:DescribeStackResources
+                  - cloudformation:GetTemplate
+                  - cloudformation:GetTemplateSummary
+                  - cloudformation:CreateChangeSet
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:ExecuteChangeSet
+                  - cloudformation:DeleteChangeSet
+                  - cloudformation:ListStackResources
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/p5-helpdesk/*'
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:aws:transform/Serverless-2016-10-31'
+              - Sid: PassOnlyTheCloudFormationRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt CloudFormationExecutionRole.Arn
+                Condition:
+                  StringEquals: { 'iam:PassedToService': cloudformation.amazonaws.com }
+              - Sid: SamArtifacts
+                Effect: Allow
+                Action: ['s3:GetObject', 's3:PutObject', 's3:ListBucket', 's3:GetBucketLocation']
+                Resource: [!GetAtt SamArtifactsBucket.Arn, !Sub '${SamArtifactsBucket.Arn}/*']
+              - Sid: PushWorkerImage
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                  - ecr:DescribeImages
+                  - ecr:DescribeImageScanFindings
+                Resource: !GetAtt WorkerRepository.Arn
+              - { Sid: EcrLogin, Effect: Allow, Action: 'ecr:GetAuthorizationToken', Resource: '*' }
+              - Sid: SignLambdaCode
+                Effect: Allow
+                Action: ['signer:StartSigningJob', 'signer:DescribeSigningJob', 'signer:GetSigningProfile']
+                Resource: '*'
+
+  # CloudFormation creates the app resources with THIS role, so the pipeline role stays small.
+  # Trade-off: broad permissions because the stack creates IAM roles, WAF, VPC and more.
+  # Tighten it with IAM Access Analyzer policy generation (Brief Week 2 deliverable).
+  CloudFormationExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: cfn-exec-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: cloudformation.amazonaws.com }
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AdministratorAccess'
+
+  # ---------------------------------------------------------------- Container registry (Brief Week 3)
+  WorkerRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Ref WorkerRepositoryName
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration: { ScanOnPush: true }
+      EncryptionConfiguration: { EncryptionType: AES256 }
+      EmptyOnDelete: true
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {"rules":[{"rulePriority":1,"description":"keep last 10 images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},"action":{"type":"expire"}}]}
+
+  SamArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'p5-helpdesk-sam-${AWS::AccountId}'
+      PublicAccessBlockConfiguration: { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      LifecycleConfiguration:
+        Rules:
+          - { Id: expire-old-artifacts, Status: Enabled, ExpirationInDays: 30 }
+
+  SamArtifactsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SamArtifactsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt SamArtifactsBucket.Arn, !Sub '${SamArtifactsBucket.Arn}/*']
+            Condition: { Bool: { 'aws:SecureTransport': 'false' } }
+
+  # ---------------------------------------------------------------- Signed Lambda code (SR-12)
+  SigningProfile:
+    Type: AWS::Signer::SigningProfile
+    Properties:
+      ProfileName: p5_helpdesk_signing
+      PlatformId: AWSLambda-SHA384-ECDSA
+      SignatureValidityPeriod: { Type: MONTHS, Value: 12 }
+
+  # ---------------------------------------------------------------- Account-level detection and audit
+  GuardDutyDetector:
+    Type: AWS::GuardDuty::Detector
+    Condition: NewDetector
+    Properties:
+      Enable: true
+      Features:
+        - Name: RUNTIME_MONITORING
+          Status: ENABLED
+          AdditionalConfiguration:
+            - { Name: ECS_FARGATE_AGENT_MANAGEMENT, Status: ENABLED }
+
+  TrailBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'p5-helpdesk-trail-${AWS::AccountId}'
+      PublicAccessBlockConfiguration: { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      LifecycleConfiguration:
+        Rules:
+          - { Id: expire-logs, Status: Enabled, ExpirationInDays: 90 }
+  TrailBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref TrailBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt TrailBucket.Arn, !Sub '${TrailBucket.Arn}/*']
+            Condition: { Bool: { 'aws:SecureTransport': 'false' } }
+          - Sid: CloudTrailAclCheck
+            Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: 's3:GetBucketAcl'
+            Resource: !GetAtt TrailBucket.Arn
+          - Sid: CloudTrailWrite
+            Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: 's3:PutObject'
+            Resource: !Sub '${TrailBucket.Arn}/AWSLogs/${AWS::AccountId}/*'
+            Condition: { StringEquals: { 's3:x-amz-acl': bucket-owner-full-control } }
+  Trail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: TrailBucketPolicy
+    Properties:
+      TrailName: p5-helpdesk-trail
+      S3BucketName: !Ref TrailBucket
+      IsLogging: true
+      IsMultiRegionTrail: true
+      IncludeGlobalServiceEvents: true
+      EnableLogFileValidation: true
+
+  # ---------------------------------------------------------------- Cost guardrail
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: p5-helpdesk-monthly
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: { Amount: !Ref BudgetUsd, Unit: USD }
+      NotificationsWithSubscribers:
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 80, ThresholdType: PERCENTAGE }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref BudgetEmail }]
+        - Notification: { NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref BudgetEmail }]
+
+Outputs:
+  DeployRoleArn:
+    Description: GitHub secret AWS_DEPLOY_ROLE_ARN
+    Value: !GetAtt GitHubDeployRole.Arn
+  CfnExecRoleArn:
+    Description: GitHub secret CFN_EXEC_ROLE_ARN
+    Value: !GetAtt CloudFormationExecutionRole.Arn
+  SamArtifactsBucket:
+    Description: GitHub variable SAM_ARTIFACTS_BUCKET
+    Value: !Ref SamArtifactsBucket
+  WorkerRepositoryUri:
+    Value: !GetAtt WorkerRepository.RepositoryUri
+  SigningProfileName:
+    Description: GitHub variable SIGNING_PROFILE_NAME
+    Value: !Ref SigningProfile
+  SigningProfileVersionArn:
+    Description: GitHub variable SIGNING_PROFILE_ARN
+    Value: !GetAtt SigningProfile.ProfileVersionArn

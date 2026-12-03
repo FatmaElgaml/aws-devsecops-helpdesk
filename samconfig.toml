@@ -1,0 +1,14 @@
+version = 0.1
+
+[default.global.parameters]
+stack_name = "p5-helpdesk"
+
+[default.build.parameters]
+cached = false
+
+[default.deploy.parameters]
+capabilities = "CAPABILITY_IAM CAPABILITY_NAMED_IAM"
+confirm_changeset = true
+# Fill these locally (do NOT commit real e-mail addresses or ARNs you consider private):
+# s3_bucket = "p5-helpdesk-sam-<ACCOUNT_ID>"
+# region = "eu-central-1"

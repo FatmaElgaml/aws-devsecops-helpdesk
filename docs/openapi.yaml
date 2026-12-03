@@ -1,0 +1,173 @@
+openapi: 3.0.3
+info:
+  title: p5-helpdesk API
+  version: 1.0.0
+  description: >
+    Secure IT helpdesk ticketing API. Every call needs a Cognito ID token in the Authorization header.
+    Roles: Employees (own tickets), Agents (own queue), Admins (all). Postman and ZAP both load this file.
+servers:
+  - url: https://{apiId}.execute-api.{region}.amazonaws.com/prod
+    variables:
+      apiId: { default: REPLACE_ME }
+      region: { default: eu-central-1 }
+security:
+  - cognito: []
+paths:
+  /tickets:
+    post:
+      summary: Submit a ticket (Employees)
+      operationId: createTicket
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateTicket' }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { type: object, properties: { ticketId: { type: string, format: uuid } } } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooMany' }
+    get:
+      summary: List tickets (own / own queue / all)
+      operationId: listTickets
+      parameters:
+        - { name: status, in: query, required: false, schema: { type: string, enum: [OPEN, IN_PROGRESS, RESOLVED, CLOSED] } }
+        - { name: nextToken, in: query, required: false, schema: { type: string } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/TicketList' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /tickets/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: Ticket with its comments and attachment list
+      operationId: getTicket
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Ticket' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      summary: Change status and/or assignee
+      operationId: patchTicket
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PatchTicket' }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Ticket' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: The ticket changed in the meantime }
+  /tickets/{id}/comments:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      summary: Add a comment
+      operationId: addComment
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateComment' }
+      responses:
+        '201': { description: Created }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /tickets/{id}/attachments:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      summary: Get a 5-minute pre-signed upload (Employees, Agents)
+      operationId: createUpload
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateAttachment' }
+      responses:
+        '201': { description: 'Created. Returns fileId and a pre-signed POST (url + fields).' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /tickets/{id}/attachments/{fileId}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: fileId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: Get a 5-minute pre-signed download, only for files GuardDuty marked clean
+      operationId: getDownload
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { url: { type: string }, expiresInSeconds: { type: integer } } } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: The file is not scanned yet, or not clean }
+components:
+  securitySchemes:
+    cognito:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: Cognito ID token
+  responses:
+    BadRequest: { description: Validation failed. The message names the field but never echoes the input. }
+    Unauthorized: { description: Missing, invalid or expired token }
+    Forbidden: { description: The caller can see the resource but may not do this }
+    NotFound: { description: Does not exist OR the caller may not see it (the two look the same) }
+    TooMany: { description: Rate limit or throttle exceeded }
+  schemas:
+    CreateTicket:
+      type: object
+      additionalProperties: false
+      required: [title, description, queue, priority]
+      properties:
+        title: { type: string, minLength: 5, maxLength: 120 }
+        description: { type: string, minLength: 1, maxLength: 4000 }
+        queue: { type: string, enum: [HARDWARE, SOFTWARE, NETWORK, ACCESS] }
+        priority: { type: string, enum: [LOW, MEDIUM, HIGH, URGENT] }
+    PatchTicket:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        status: { type: string, enum: [OPEN, IN_PROGRESS, RESOLVED, CLOSED] }
+        assigneeSub: { type: string, format: uuid }
+    CreateComment:
+      type: object
+      additionalProperties: false
+      required: [body]
+      properties:
+        body: { type: string, minLength: 1, maxLength: 2000 }
+    CreateAttachment:
+      type: object
+      additionalProperties: false
+      required: [fileName, contentType, size]
+      properties:
+        fileName: { type: string, maxLength: 100, example: screenshot.png }
+        contentType: { type: string, example: image/png }
+        size: { type: integer, minimum: 1, maximum: 10485760 }
+    Ticket:
+      type: object
+      properties:
+        ticketId: { type: string, format: uuid }
+        title: { type: string }
+        description: { type: string }
+        queue: { type: string }
+        priority: { type: string }
+        status: { type: string }
+        ownerSub: { type: string }
+        assigneeSub: { type: string }
+        createdAt: { type: string }
+        updatedAt: { type: string }
+        comments: { type: array, items: { type: object } }
+        attachments: { type: array, items: { type: object } }
+    TicketList:
+      type: object
+      properties:
+        tickets: { type: array, items: { $ref: '#/components/schemas/Ticket' } }
+        nextToken: { type: string }

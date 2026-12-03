@@ -1,0 +1,211 @@
+name: ci
+
+# One workflow, every security gate (Brief Week 1, Section 5.9 of the design document).
+#   every pull request : secrets -> SAST -> SCA/IaC -> tests -> template lint -> image scan
+#   merge to main      : all of the above, then sign + deploy + DAST (ZAP baseline)
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  secrets:
+    name: Secrets scan (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  sast:
+    name: SAST (Semgrep)
+    runs-on: ubuntu-latest
+    container: { image: semgrep/semgrep }
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Semgrep - fail on high-severity findings
+        run: semgrep scan --config p/python --config p/owasp-top-ten --severity ERROR --error --sarif --output semgrep.sarif .
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: semgrep-sarif, path: semgrep.sarif }
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        continue-on-error: true      # code scanning needs a public repo or GitHub Advanced Security
+        with: { sarif_file: semgrep.sarif, category: semgrep }
+
+  sca-iac:
+    name: SCA and IaC (Trivy)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Trivy filesystem scan - dependencies, misconfigurations, secrets in files
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scanners: vuln,misconfig,secret
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+          format: sarif
+          output: trivy-fs.sarif
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: trivy-fs-sarif, path: trivy-fs.sarif }
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        continue-on-error: true
+        with: { sarif_file: trivy-fs.sarif, category: trivy-fs }
+
+  test:
+    name: Unit tests and template lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install pytest
+      - run: pytest --junitxml=test-report.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: test-report, path: test-report.xml }
+      - uses: aws-actions/setup-sam@v2
+        with: { use-installer: true }
+      - name: Validate and lint the SAM template (needs a region, no credentials)
+        run: sam validate --lint --region eu-central-1
+        env:
+          AWS_DEFAULT_REGION: eu-central-1
+
+  image:
+    name: Build and scan the worker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build (not pushed yet)
+        uses: docker/build-push-action@v6
+        with:
+          context: worker
+          tags: p5-helpdesk-worker:${{ github.sha }}
+          outputs: type=docker,dest=/tmp/worker-image.tar
+      - run: docker load --input /tmp/worker-image.tar
+      - name: Trivy image scan - fail on high or critical with a fix available
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: p5-helpdesk-worker:${{ github.sha }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+          format: table
+          output: trivy-image.txt
+      - name: Software bill of materials (CycloneDX)
+        if: always()
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: p5-helpdesk-worker:${{ github.sha }}
+          format: cyclonedx
+          output: sbom.cdx.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: image-scan-and-sbom
+          path: |
+            trivy-image.txt
+            sbom.cdx.json
+      - uses: actions/upload-artifact@v4
+        with: { name: worker-image, path: /tmp/worker-image.tar, retention-days: 1 }
+
+  deploy:
+    name: Sign, deploy and DAST
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [secrets, sast, sca-iac, test, image]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write        # OIDC: no AWS keys stored in GitHub
+      contents: read
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      STACK: p5-helpdesk
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: aws-actions/setup-sam@v2
+        with: { use-installer: true }
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Push the scanned image (immutable tag = commit SHA)
+        uses: actions/download-artifact@v4
+        with: { name: worker-image, path: /tmp }
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Push to ECR
+        run: |
+          docker load --input /tmp/worker-image.tar
+          REPO="${{ steps.ecr.outputs.registry }}/p5-helpdesk-worker"
+          # Tags are immutable: on a re-run of the same commit the image is already there.
+          if aws ecr describe-images --repository-name p5-helpdesk-worker --image-ids imageTag="${GITHUB_SHA}" >/dev/null 2>&1; then
+            echo "image ${GITHUB_SHA} already in ECR - skipping push"
+          else
+            docker tag "p5-helpdesk-worker:${GITHUB_SHA}" "${REPO}:${GITHUB_SHA}"
+            docker push "${REPO}:${GITHUB_SHA}"
+          fi
+
+      - name: Build
+        run: sam build --template-file template.yaml
+
+      - name: Deploy (Lambda code is signed; unsigned code is refused by the code signing config)
+        run: |
+          SIGN_ARGS=""
+          if [ -n "${{ vars.SIGNING_PROFILE_NAME }}" ]; then
+            for FN in TicketsFunction CommentsFunction AttachmentsFunction; do
+              SIGN_ARGS="$SIGN_ARGS --signing-profiles ${FN}=${{ vars.SIGNING_PROFILE_NAME }}"
+            done
+          fi
+          sam deploy \
+            --stack-name "$STACK" \
+            --s3-bucket "${{ vars.SAM_ARTIFACTS_BUCKET }}" \
+            --region "$AWS_REGION" \
+            --role-arn "${{ secrets.CFN_EXEC_ROLE_ARN }}" \
+            --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM \
+            --no-confirm-changeset --no-fail-on-empty-changeset \
+            $SIGN_ARGS \
+            --parameter-overrides \
+              "AlarmEmail=${{ secrets.ALARM_EMAIL }}" \
+              "ChatSecretArn=${{ secrets.CHAT_SECRET_ARN }}" \
+              "SenderEmail=${{ vars.SENDER_EMAIL }}" \
+              "WorkerImageTag=${GITHUB_SHA}" \
+              "WorkerDesiredCount=${{ vars.WORKER_DESIRED_COUNT || 0 }}" \
+              "SigningProfileArn=${{ vars.SIGNING_PROFILE_ARN }}"
+
+      - name: Read the API URL
+        id: out
+        run: |
+          URL=$(aws cloudformation describe-stacks --stack-name "$STACK" \
+                --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
+          echo "api_url=$URL" >> "$GITHUB_OUTPUT"
+
+      - name: DAST - ZAP baseline scan of the API URL
+        uses: zaproxy/action-baseline@v0.14.0
+        with:
+          target: ${{ steps.out.outputs.api_url }}
+          allow_issue_writing: false
+          fail_action: false       # report is kept as evidence; the signed-in scan is run by hand on Day 3
