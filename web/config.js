@@ -1,7 +1,6 @@
-// Public settings only (no secrets). Fill the three values from the app stack outputs:
-//   aws cloudformation describe-stacks --stack-name p5-helpdesk --query "Stacks[0].Outputs" --output table
+// Public settings only (no secrets).
 window.HELPDESK_CONFIG = {
-  apiBase: "https://REPLACE_API_ID.execute-api.eu-central-1.amazonaws.com/prod",   // output ApiUrl
-  cognitoDomain: "https://p5-helpdesk-REPLACE_ACCOUNT_ID.auth.eu-central-1.amazoncognito.com", // output HostedUiDomain
-  clientId: "REPLACE_CLIENT_ID",                                                   // output UserPoolClientId
+  apiBase: "https://ud2ha5prnf.execute-api.us-east-1.amazonaws.com/prod",
+  cognitoDomain: "https://p5-helpdesk-175921210176.auth.us-east-1.amazoncognito.com",
+  clientId: "38jdlsidlnlfp0gm001ug82pr2",
 };
