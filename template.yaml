@@ -51,11 +51,16 @@ Parameters:
     Type: String
     Default: 'true'
     AllowedValues: ['true', 'false']
+  EnableMalwareProtection:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
 
 Conditions:
   HasSigning: !Not [!Equals [!Ref SigningProfileArn, '']]
   HasWorker: !Not [!Equals [!Ref WorkerDesiredCount, 0]]
   FlowLogsOn: !Equals [!Ref EnableFlowLogs, 'true']
+  MalwareProtectionOn: !Equals [!Ref EnableMalwareProtection, 'true']
 
 Globals:
   Function:
@@ -247,6 +252,7 @@ Resources:
 
   MalwareProtectionPlan:
     Type: AWS::GuardDuty::MalwareProtectionPlan
+    Condition: MalwareProtectionOn
     Properties:
       Role: !GetAtt GuardDutyMalwareRole.Arn
       ProtectedResource:
