@@ -64,6 +64,7 @@ async function finishLogin(code, state) {
 
 function logout() {
   sessionStorage.clear();
+  if (CFG.devMode) return location.reload();
   const q = new URLSearchParams({ client_id: CFG.clientId, logout_uri: REDIRECT });
   location.assign(CFG.cognitoDomain + "/logout?" + q);
 }
@@ -92,7 +93,41 @@ async function api(path, method = "GET", body) {
 }
 
 /* ---------- views ---------- */
+/* Local practice mode only (scripts/local_server.py sets devMode). Never present in the deployed config.js. */
+async function devLogin(email, group, queue) {
+  // The same e-mail always gives the same user id, so a person keeps seeing their own tickets.
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(email.toLowerCase())));
+  const hex = [...hash.slice(0, 16)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const sub = hex.slice(0, 8) + "-" + hex.slice(8, 12) + "-4" + hex.slice(13, 16) + "-8" + hex.slice(17, 20) + "-" + hex.slice(20, 32);
+  const part = (o) => btoa(JSON.stringify(o)).replace(/=+$/, "");
+  const payload = { sub, email, "cognito:groups": [group], "custom:queue": queue, exp: Math.floor(Date.now() / 1000) + 3000 };
+  sessionStorage.setItem("idToken", part({ alg: "none" }) + "." + part(payload) + ".local");
+  location.reload();
+}
+
+function viewDevLogin() {
+  const email = el("input", { type: "email", placeholder: "name@example.com" });
+  const role = el("select", {}, el("option", { value: "Employees" }, "Employee"), el("option", { value: "Agents" }, "Agent"), el("option", { value: "Admins" }, "Admin"));
+  const queue = el("select", {}, ...["HARDWARE", "SOFTWARE", "NETWORK", "ACCESS"].map((q) => el("option", { value: q }, q)));
+  const queueBox = el("div", {}, el("label", {}, "Queue (agents only)"), queue);
+  queueBox.style.display = "none";
+  role.addEventListener("change", () => { queueBox.style.display = role.value === "Agents" ? "" : "none"; });
+  const err = el("p", { class: "msg err" }, "Enter an e-mail address.");
+  err.style.display = "none";
+  const go = el("button", { onclick: () => {
+    if (!email.value.includes("@")) { err.style.display = ""; return; }
+    devLogin(email.value.trim(), role.value, role.value === "Agents" ? queue.value : "");
+  } }, "Enter");
+  const quick = [["alice@example.com", "Employees", "", "Alice"], ["bob@example.com", "Employees", "", "Bob"],
+    ["hw-agent@example.com", "Agents", "HARDWARE", "Agent HARDWARE"], ["acc-agent@example.com", "Agents", "ACCESS", "Agent ACCESS"], ["admin@example.com", "Admins", "", "Admin"]];
+  show(el("div", { class: "card" }, el("h2", {}, "Local practice mode"), err,
+    el("label", {}, "E-mail"), email, el("label", {}, "Role"), role, queueBox, el("p", {}, go)),
+    el("div", { class: "card" }, el("h2", {}, "Quick users"),
+      el("div", { class: "row" }, ...quick.map((u) => el("button", { class: "secondary", onclick: () => devLogin(u[0], u[1], u[2]) }, u[3])))));
+}
+
 function viewLogin(error) {
+  if (CFG.devMode) return viewDevLogin();
   show(el("div", { class: "card" },
     el("h2", {}, "Sign in"),
     error ? el("p", { class: "msg err" }, error) : "",
