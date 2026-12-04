@@ -1,0 +1,31 @@
+:root { --bg:#f4f6f8; --card:#fff; --ink:#1d2733; --muted:#5d6b7a; --line:#dde3ea; --brand:#1f5eff; --bad:#c62828; --ok:#1b7f3b; }
+* { box-sizing: border-box; }
+body { margin:0; font:15px/1.45 system-ui, "Segoe UI", Arial, sans-serif; background:var(--bg); color:var(--ink); }
+header { display:flex; justify-content:space-between; align-items:center; padding:12px 24px; background:var(--ink); color:#fff; }
+header h1 { margin:0; font-size:18px; }
+#who { display:flex; gap:10px; align-items:center; font-size:13px; }
+main { max-width:1000px; margin:20px auto; padding:0 16px; display:grid; gap:16px; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:16px; }
+.card h2 { margin:0 0 12px; font-size:16px; }
+.row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+.row.between { justify-content:space-between; }
+label { display:block; font-weight:600; margin:10px 0 4px; }
+input, select, textarea { width:100%; padding:8px; border:1px solid var(--line); border-radius:6px; font:inherit; }
+textarea { min-height:90px; resize:vertical; }
+button { padding:8px 14px; border:0; border-radius:6px; background:var(--brand); color:#fff; font:inherit; cursor:pointer; }
+button.secondary { background:#e8edf3; color:var(--ink); }
+button.small { padding:4px 10px; font-size:13px; }
+button:disabled { opacity:.5; cursor:default; }
+table { width:100%; border-collapse:collapse; }
+th, td { text-align:left; padding:8px; border-bottom:1px solid var(--line); vertical-align:top; }
+tr.click { cursor:pointer; } tr.click:hover { background:#f0f5ff; }
+.badge { display:inline-block; padding:2px 8px; border-radius:10px; font-size:12px; background:#e8edf3; }
+.badge.OPEN { background:#fff1cc; } .badge.IN_PROGRESS { background:#d9e8ff; } .badge.RESOLVED { background:#d8f3df; } .badge.CLOSED { background:#e6e6e6; }
+.badge.URGENT, .badge.HIGH { background:#ffd9d9; }
+.muted { color:var(--muted); font-size:13px; }
+.msg { padding:10px 12px; border-radius:6px; margin:0 0 8px; }
+.msg.err { background:#fdecec; color:var(--bad); } .msg.ok { background:#e7f6ec; color:var(--ok); }
+.comment { border-left:3px solid var(--line); padding:4px 10px; margin:8px 0; white-space:pre-wrap; }
+.desc { white-space:pre-wrap; }
+.grid2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+@media (max-width:640px) { .grid2 { grid-template-columns:1fr; } }

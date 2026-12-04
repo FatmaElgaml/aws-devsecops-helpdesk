@@ -37,6 +37,11 @@ Parameters:
   CallbackUrl:
     Type: String
     Default: https://oauth.pstmn.io/v1/callback
+  WebOrigin:
+    Type: String
+    Default: https://fatmaelgaml.github.io
+    AllowedPattern: '^https?://[A-Za-z0-9.:-]+$'
+    Description: Origin (scheme + host, no path, no trailing slash) that serves the web app. Used for CORS and the Cognito redirect.
   RateLimitPer5Min:
     Type: Number
     Default: 500
@@ -65,6 +70,7 @@ Globals:
         TABLE_NAME: !Ref TableName
         EVENT_QUEUE_URL: !Ref EventsQueue
         BUCKET_NAME: !Ref AttachmentsBucket
+        ALLOWED_ORIGIN: !Ref WebOrigin
     Tags:
       Project: p5-helpdesk
       Env: demo
@@ -153,6 +159,12 @@ Resources:
       VersioningConfiguration: { Status: Enabled }
       OwnershipControls:
         Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      CorsConfiguration:                     # lets the web app POST to the 5-minute pre-signed upload
+        CorsRules:
+          - AllowedMethods: [POST]
+            AllowedOrigins: [!Ref WebOrigin]
+            AllowedHeaders: ['*']
+            MaxAge: 600
       LifecycleConfiguration:
         Rules:
           - Id: expire-after-90-days
@@ -307,12 +319,18 @@ Resources:
     Type: AWS::Cognito::UserPoolClient
     Properties:
       UserPoolId: !Ref UserPool
-      ClientName: postman
+      ClientName: helpdesk-clients     # Postman and the web app
       GenerateSecret: false              # public client, PKCE
       AllowedOAuthFlowsUserPoolClient: true
       AllowedOAuthFlows: [code]
       AllowedOAuthScopes: [openid, email, profile]
-      CallbackURLs: [!Ref CallbackUrl]
+      CallbackURLs:
+        - !Ref CallbackUrl
+        - !Sub '${WebOrigin}/aws-devsecops-helpdesk/'
+        - http://localhost:8080/
+      LogoutURLs:
+        - !Sub '${WebOrigin}/aws-devsecops-helpdesk/'
+        - http://localhost:8080/
       SupportedIdentityProviders: [COGNITO]
       ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
       PreventUserExistenceErrors: ENABLED
@@ -337,6 +355,20 @@ Resources:
       Name: p5-helpdesk-api
       StageName: prod
       TracingEnabled: true
+      Cors:                                  # browser web app (preflight). Bearer tokens only, no cookies.
+        AllowOrigin: !Sub "'${WebOrigin}'"
+        AllowHeaders: "'Authorization,Content-Type'"
+        AllowMethods: "'GET,POST,PATCH,OPTIONS'"
+        MaxAge: 600
+      GatewayResponses:                      # keep 401/403/429 readable by the browser
+        DEFAULT_4XX:
+          ResponseParameters:
+            Headers:
+              Access-Control-Allow-Origin: !Sub "'${WebOrigin}'"
+        DEFAULT_5XX:
+          ResponseParameters:
+            Headers:
+              Access-Control-Allow-Origin: !Sub "'${WebOrigin}'"
       Auth:
         DefaultAuthorizer: CognitoAuthorizer
         AddDefaultAuthorizerToCorsPreflight: false
@@ -961,5 +993,7 @@ Outputs:
     Value: !Ref UserPool
   UserPoolClientId:
     Value: !Ref UserPoolClient
+  WebAppUrl:
+    Value: !Sub '${WebOrigin}/aws-devsecops-helpdesk/'
   HostedUiDomain:
     Value: !Sub 'https://p5-helpdesk-${AWS::AccountId}.auth.${AWS::Region}.amazoncognito.com'

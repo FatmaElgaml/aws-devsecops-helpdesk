@@ -189,6 +189,23 @@ Synthetic data: `API_URL=... EMPLOYEE_TOKEN=... python3 scripts/seed_tickets.py 
 
 ---
 
+## 7b. Web app (optional client, replaces Postman for demos)
+
+The folder `web/` is a static page (HTML, CSS, JavaScript). It signs in through the Cognito Hosted UI (PKCE, MFA) and calls the same API. It stores no secrets and uses no `innerHTML`.
+
+1. After the first deploy, read the stack outputs:
+   ```bash
+   aws cloudformation describe-stacks --stack-name p5-helpdesk --query "Stacks[0].Outputs" --output table
+   ```
+2. Edit `web/config.js` with `ApiUrl`, `HostedUiDomain` and `UserPoolClientId`. These values are public, not secrets.
+3. Commit and push. The workflow `web` publishes `web/` to GitHub Pages. One-time setting: **Settings > Pages > Source: GitHub Actions**.
+4. Open `https://<OWNER>.github.io/aws-devsecops-helpdesk/`. If your GitHub user is not `fatmaelgaml`, deploy the stack with `WebOrigin=https://<owner>.github.io` (CORS and the Cognito redirect use it).
+5. To try it on your laptop instead: `cd web && python -m http.server 8080`, open `http://localhost:8080/`, and deploy once with `WebOrigin=http://localhost:8080`.
+
+Roles in the page: Employees create tickets and upload files; Agents and Admins change status. The API still enforces every rule, the page only hides buttons.
+
+---
+
 ## 8. Week 3: container and monitoring
 
 - Check the worker: ECS > Cluster `p5-helpdesk` > Service > Task (RUNNING). Logs are in `/helpdesk/worker`.

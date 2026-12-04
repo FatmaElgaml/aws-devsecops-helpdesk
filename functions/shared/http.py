@@ -2,6 +2,7 @@
 import base64
 import json
 import logging
+import os
 from decimal import Decimal
 
 from .auth import user_from_event
@@ -26,8 +27,16 @@ def _json_default(obj):
     raise TypeError("not serialisable")
 
 
+def _headers():
+    """Security headers, plus CORS for the one configured web origin (never '*')."""
+    origin = os.environ.get("ALLOWED_ORIGIN")
+    if not origin:
+        return SECURITY_HEADERS
+    return {**SECURITY_HEADERS, "Access-Control-Allow-Origin": origin, "Vary": "Origin"}
+
+
 def respond(status, body):
-    return {"statusCode": status, "headers": SECURITY_HEADERS, "body": json.dumps(body, default=_json_default)}
+    return {"statusCode": status, "headers": _headers(), "body": json.dumps(body, default=_json_default)}
 
 
 def parse_body(event):
