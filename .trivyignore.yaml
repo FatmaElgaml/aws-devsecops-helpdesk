@@ -21,6 +21,7 @@ misconfigurations:
   - id: AWS-0132
     paths: [baseline.yaml]
     statement: >-
-      Accepted for the SAM artifacts bucket only. It holds temporary build packages that expire
+      Accepted for the SAM artifacts bucket. It holds temporary build packages that expire
       after 30 days, no business data. SSE-S3 (AES256) plus a TLS-only bucket policy and Block
-      Public Access are enabled. The CloudTrail bucket does use a customer managed KMS key.
+      Public Access are enabled. Trivy can only scope this rule to the file, but the CloudTrail
+      bucket in the same file is encrypted with a customer managed KMS key (TrailKey).
