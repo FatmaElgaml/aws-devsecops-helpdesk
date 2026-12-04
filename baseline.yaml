@@ -255,7 +255,7 @@ Resources:
     Properties:
       TrailName: p5-helpdesk-trail
       S3BucketName: !Ref TrailBucket
-      KMSKeyId: !Ref TrailKey
+      KMSKeyId: !GetAtt TrailKey.Arn
       IsLogging: true
       IsMultiRegionTrail: true
       IncludeGlobalServiceEvents: true

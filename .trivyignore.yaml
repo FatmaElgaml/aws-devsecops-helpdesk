@@ -1,6 +1,14 @@
 # Accepted Trivy misconfiguration findings. Every entry needs a reason (reviewed by the team).
 # Scoped by file path so the same rule still fires anywhere else.
 misconfigurations:
+  - id: AWS-0015
+    paths: [baseline.yaml]
+    statement: >-
+      False positive (scanner limitation). The Trail IS encrypted with the customer managed key
+      TrailKey (property KMSKeyId, which is the spelling CloudFormation requires). Trivy's
+      CloudFormation adapter reads the property as "KmsKeyId" (different capitalisation), so it
+      never sees the key. Verify in AWS: CloudTrail > Trails > p5-helpdesk-trail > "SSE-KMS
+      encryption: Enabled" (evidence screenshot).
   - id: AWS-0035
     paths: [template.yaml]
     statement: >-
